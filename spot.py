@@ -6,16 +6,18 @@ Pipeline:
   1. Detect the two circular cards (Hough Circle Transform, contour fallback).
   2. Crop + mask each card.
   3. Send the full image + both card crops (+ a labeled sheet of the National
-     Parks one-shot examples) to Claude for zero-shot recognition, constrained
-     to the official class list.
+     Parks one-shot examples) to a vision-language model (Gemini free tier by
+     default, or Claude) for zero-shot recognition, constrained to the class list.
   4. Snap the answer to a valid class name and write the Kaggle CSV.
 
 Usage:
-  python spotit.py images/ --out Gomez.csv
-  python spotit.py my_photos/ --labels my_labels.csv          # score your own photos
+  python spotit.py --list-models                               # which Gemini models your key can use
   python spotit.py images/ --dry-run --debug-dir debug/        # detection only, no API calls
+  python spotit.py my_photos/ --labels my_labels.csv           # score your own photos
+  python spotit.py images/ --out Gomez.csv                     # submission
 
-Requires ANTHROPIC_API_KEY in the environment.
+Gemini: GEMINI_API_KEY env var (free key from aistudio.google.com).
+Claude: --provider claude, ANTHROPIC_API_KEY env var.
 """
 
 import argparse
@@ -27,6 +29,7 @@ import os
 import re
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -228,33 +231,95 @@ Steps:
 4. End your reply with exactly one final line:  ANSWER: <name>"""
 
 
-class ClaudeClassifier:
-    def __init__(self, model, ref_sheet=None, max_tokens=1500):
-        import anthropic  # imported here so --dry-run works without the SDK
-        self.client = anthropic.Anthropic(max_retries=6)
-        self.model = model
-        self.ref_sheet = ref_sheet
-        self.max_tokens = max_tokens
+def build_request(img, crops, ref_sheet):
+    """Return (list_of_images, prompt_text) shared by every backend."""
+    images, names = [img], ["the full photo"]
+    for i, c in enumerate(crops[:2]):
+        images.append(c); names.append(f"a close-up crop of card {i + 1}")
+    if ref_sheet is not None:
+        images.append(ref_sheet)
+        names.append("a labeled reference sheet of National Parks deck symbols")
+    image_list = "; ".join(f"image {i + 1} is {n}" for i, n in enumerate(names))
+    if len(crops) < 2:
+        image_list += " (automatic card cropping failed, rely on the full photo)"
+    text = PROMPT.format(image_list=image_list, standard=", ".join(STANDARD),
+                         parks=", ".join(PARKS), niners=", ".join(NINERS))
+    return images, text
+
+
+class QuotaExhausted(Exception):
+    pass
+
+
+class RateLimiter:
+    """Keeps requests under the free tier's requests-per-minute cap."""
+    def __init__(self, rpm):
+        self.interval = 60.0 / rpm if rpm else 0
+        self.lock = threading.Lock()
+        self.next_t = 0.0
+
+    def wait(self):
+        with self.lock:
+            now = time.monotonic()
+            t = max(now, self.next_t)
+            self.next_t = t + self.interval
+        time.sleep(max(0, t - now))
+
+
+class GeminiClassifier:
+    """Google Gemini via the free tier (key from aistudio.google.com, no billing needed)."""
+    def __init__(self, model, ref_sheet=None, rpm=5):
+        from google import genai  # pip install google-genai
+        from google.genai import types
+        self.types = types
+        self.client = genai.Client()  # reads GEMINI_API_KEY (or GOOGLE_API_KEY)
+        self.model, self.ref_sheet = model, ref_sheet
+        self.limiter = RateLimiter(rpm)
 
     def classify(self, img, crops):
-        content, names = [], []
-        content.append(img_block(img)); names.append("the full photo")
-        for i, c in enumerate(crops[:2]):
-            content.append(img_block(c)); names.append(f"a close-up crop of card {i + 1}")
-        if self.ref_sheet is not None:
-            content.append(img_block(self.ref_sheet))
-            names.append("a labeled reference sheet of National Parks deck symbols")
-        image_list = "; ".join(f"image {i + 1} is {n}" for i, n in enumerate(names))
-        if len(crops) < 2:
-            image_list += " (automatic card cropping failed, rely on the full photo)"
-        content.append({"type": "text", "text": PROMPT.format(
-            image_list=image_list, standard=", ".join(STANDARD),
-            parks=", ".join(PARKS), niners=", ".join(NINERS))})
+        images, text = build_request(img, crops, self.ref_sheet)
+        parts = [self.types.Part.from_bytes(data=base64.standard_b64decode(to_b64_jpeg(im)),
+                                            mime_type="image/jpeg") for im in images]
+        parts.append(text)
+        for attempt in range(6):
+            self.limiter.wait()
+            try:
+                resp = self.client.models.generate_content(model=self.model, contents=parts)
+                return resp.text or ""
+            except Exception as e:
+                msg = str(e)
+                if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+                    if "PerDay" in msg or "per day" in msg.lower():
+                        raise QuotaExhausted(msg)
+                    time.sleep(min(90, 15 * (attempt + 1)))  # per-minute limit: back off
+                    continue
+                if "404" in msg or "NOT_FOUND" in msg:
+                    sys.exit(f"Model '{self.model}' not found. Run with --list-models to see valid names.")
+                if attempt < 2 and ("500" in msg or "503" in msg or "UNAVAILABLE" in msg):
+                    time.sleep(10)
+                    continue
+                raise
+        raise QuotaExhausted("still rate-limited after retries")
+
+
+class ClaudeClassifier:
+    """Anthropic Claude (paid API credits from console.anthropic.com)."""
+    def __init__(self, model, ref_sheet=None, max_tokens=1500):
+        import anthropic  # pip install anthropic
+        self.client = anthropic.Anthropic(max_retries=6)
+        self.model, self.ref_sheet, self.max_tokens = model, ref_sheet, max_tokens
+
+    def classify(self, img, crops):
+        images, text = build_request(img, crops, self.ref_sheet)
+        content = [img_block(im) for im in images] + [{"type": "text", "text": text}]
         resp = self.client.messages.create(
             model=self.model, max_tokens=self.max_tokens,
             messages=[{"role": "user", "content": content}],
         )
         return "".join(b.text for b in resp.content if b.type == "text")
+
+
+DEFAULT_MODELS = {"gemini": "gemini-3.5-flash-lite", "claude": "claude-opus-5-5"}
 
 
 def snap_to_class(text, classes=ALL_CLASSES):
@@ -299,18 +364,33 @@ def load_labels(path):
 
 def main():
     ap = argparse.ArgumentParser(description="Spot-It solver (CSE 185)")
-    ap.add_argument("image_dir")
+    ap.add_argument("image_dir", nargs="?")
     ap.add_argument("--out", default="predictions.csv", help="output CSV (rename to LastName_LastName.csv)")
-    ap.add_argument("--model", default="claude-opus-5-5")
+    ap.add_argument("--provider", choices=["gemini", "claude"], default="gemini",
+                    help="gemini = free tier (default); claude = paid API")
+    ap.add_argument("--model", default=None, help="model ID (see --list-models)")
+    ap.add_argument("--list-models", action="store_true", help="print Gemini models your key can use")
+    ap.add_argument("--rpm", type=float, default=5, help="max requests/minute (free tier is low)")
     ap.add_argument("--oneshot-dir", default=None, help="folder of National Parks one-shot examples")
-    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--cache", default="cache.json", help="saves replies so reruns don't re-pay")
     ap.add_argument("--debug-dir", default=None, help="save card crops here (good for report figures)")
     ap.add_argument("--labels", default=None, help="CSV (ID,Class) of your own photos to score accuracy")
     ap.add_argument("--dry-run", action="store_true", help="detection only, no API calls")
     ap.add_argument("--fallback", default="pencil", help="class written if everything fails")
     args = ap.parse_args()
+    args.model = args.model or DEFAULT_MODELS[args.provider]
 
+    if args.list_models:
+        from google import genai
+        for m in genai.Client().models.list():
+            acts = getattr(m, "supported_actions", None) or []
+            if not acts or "generateContent" in acts:
+                print(m.name.replace("models/", ""))
+        return
+
+    if not args.image_dir:
+        sys.exit("Give the image folder, e.g. python spotit.py data/images")
     images = list_images(args.image_dir)
     if not images:
         sys.exit(f"No images found in {args.image_dir}")
@@ -332,7 +412,13 @@ def main():
     if Path(args.cache).exists() and not args.dry_run:
         cache = json.loads(Path(args.cache).read_text())
     lock = threading.Lock()
-    clf = None if args.dry_run else ClaudeClassifier(args.model, ref_sheet)
+    if args.dry_run:
+        clf = None
+    elif args.provider == "gemini":
+        clf = GeminiClassifier(args.model, ref_sheet, rpm=args.rpm)
+    else:
+        clf = ClaudeClassifier(args.model, ref_sheet)
+    stop = threading.Event()  # set when the daily free quota runs out
     cache_key = lambda p: f"{args.model}|{p.name}"
 
     def work(p):
@@ -349,7 +435,13 @@ def main():
         with lock:
             reply = cache.get(k)
         if reply is None:
-            reply = clf.classify(img, crops)
+            if stop.is_set():
+                return p.name, None, "skipped (quota)"
+            try:
+                reply = clf.classify(img, crops)
+            except QuotaExhausted:
+                stop.set()
+                return p.name, None, "skipped (quota)"
             with lock:
                 cache[k] = reply
                 Path(args.cache).write_text(json.dumps(cache, indent=1))
@@ -378,6 +470,13 @@ def main():
         for p in images:
             w.writerow([p.name, results.get(p.name) or args.fallback])
     print("wrote", args.out)
+    missing = sum(1 for p in images if not results.get(p.name))
+    if stop.is_set():
+        print(f"\n*** Daily free quota used up. {missing} images still need answers. "
+              f"Run the same command again after midnight Pacific; finished images are cached "
+              f"and won't be re-sent. Don't submit until 'missing' is 0. ***")
+    elif missing:
+        print(f"\nWarning: {missing} images got the fallback class '{args.fallback}'.")
 
     if args.labels:
         gt = load_labels(args.labels)
