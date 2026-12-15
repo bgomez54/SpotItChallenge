@@ -78,59 +78,84 @@ def _resize_max(img, max_side):
     return cv2.resize(img, (int(w * s), int(h * s)), interpolation=cv2.INTER_AREA), s
 
 
-def _pick_two(circles):
-    """Pick the two best circles whose centers aren't nearly identical.
-    Overlap is allowed (Tier 2 has overlapping cards)."""
-    if not circles:
-        return []
-    first = circles[0]
-    for c in circles[1:]:
-        d = np.hypot(c[0] - first[0], c[1] - first[1])
-        if d > 0.6 * min(c[2], first[2]):
-            return [first, c]
-    return [first]
-
-
-def detect_hough(small):
-    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-    gray = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
-    gray = cv2.medianBlur(gray, 5)
-    m = min(gray.shape[:2])
-    found = cv2.HoughCircles(
-        gray, cv2.HOUGH_GRADIENT, dp=1.2, minDist=m * 0.25,
-        param1=120, param2=45, minRadius=int(m * 0.15), maxRadius=int(m * 0.55),
-    )
-    if found is None:
-        return []
-    return _pick_two([tuple(map(float, c)) for c in found[0]])  # sorted by votes
-
-
-def detect_contours(small):
-    """Fallback: cards are bright, low-saturation blobs. Threshold and take the two
-    largest roughly circular contours."""
+def card_mask(small):
+    """Bright, unsaturated pixels = card paper. Otsu on (V - S) adapts to each photo."""
     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
-    s, v = hsv[..., 1], hsv[..., 2]
-    whiteness = cv2.subtract(v, s)  # bright and unsaturated -> high
-    _, mask = cv2.threshold(whiteness, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k, iterations=2)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
-    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    area_img = small.shape[0] * small.shape[1]
+    wh = cv2.subtract(hsv[..., 2], hsv[..., 1])
+    t, _ = cv2.threshold(wh, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    return (wh > max(t, 120)).astype(np.uint8)
+
+
+def ring_frac(mask, x, y, r0, r1):
+    """Fraction of an annulus (r0..r1 around x,y) that is card-white. Off-image counts as not white."""
+    h, w = mask.shape
+    R = int(r1) + 2
+    x0, y0, x1, y1 = max(int(x) - R, 0), max(int(y) - R, 0), min(int(x) + R, w), min(int(y) + R, h)
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    d = np.hypot(xx - x, yy - y)
+    sel = (d >= r0) & (d < r1)
+    return float(mask[y0:y1, x0:x1][sel].sum()) / max(np.pi * (r1 * r1 - r0 * r0), 1.0)
+
+
+def detect_circles(small, mask):
+    """Hough candidates, each verified: a real card has a white rim just inside the circle
+    and (usually) non-white just outside. Returns up to 2 circles, best first."""
+    g = cv2.medianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), 5)
+    m = min(g.shape)
     cands = []
-    for c in cnts:
-        a = cv2.contourArea(c)
-        if a < 0.02 * area_img:
+    for p2 in (40, 30, 22):  # progressively more sensitive
+        f = cv2.HoughCircles(g, cv2.HOUGH_GRADIENT, dp=1.2, minDist=m * 0.04, param1=100,
+                             param2=p2, minRadius=int(m * 0.05), maxRadius=int(m * 0.5))
+        if f is not None:
+            cands += [tuple(map(float, c)) for c in f[0][:60]]
+        if len(cands) >= 40:
+            break
+    scored = []
+    for (x, y, r) in cands:
+        rim = ring_frac(mask, x, y, 0.82 * r, 0.97 * r)
+        outside = ring_frac(mask, x, y, 1.06 * r, 1.22 * r)
+        body = ring_frac(mask, x, y, 0, 0.97 * r)
+        if rim > 0.75 and body > 0.5:
+            scored.append(((rim - 0.6 * outside) * r, (x, y, r)))
+    scored.sort(key=lambda t: -t[0])
+    if not scored:
+        return []
+    best = scored[0][1]
+    for _, c in scored[1:]:
+        d = np.hypot(c[0] - best[0], c[1] - best[1])
+        if 0.7 < c[2] / best[2] < 1.4 and d > 0.75 * max(c[2], best[2]):
+            return [best, c]
+    return [best]
+
+
+def card_region(small, mask, pad=0.12):
+    """Bounding box around all card-like white blobs (works even when cards overlap)."""
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    solid = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k)
+    solid = cv2.morphologyEx(solid, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(solid)
+    H, W = mask.shape
+    boxes = []
+    for i in range(1, n):
+        x, y, w, h, a = stats[i]
+        if a < 0.004 * H * W:
             continue
-        (x, y), r = cv2.minEnclosingCircle(c)
-        fill = a / (np.pi * r * r + 1e-6)  # 1.0 for a perfect circle
-        if fill > 0.35:  # merged/overlapping cards still pass
-            cands.append((fill * a, (x, y, r)))
-    cands.sort(reverse=True)
-    return _pick_two([c for _, c in cands])
+        fill = mask[lab == i].mean()  # cards have coloured symbols -> not 100% white
+        if 0.3 < fill < 0.97 and 0.3 < w / max(h, 1) < 3.3:
+            boxes.append((a, x, y, x + w, y + h))
+    if not boxes:
+        return None
+    boxes.sort(reverse=True)
+    boxes = [b for b in boxes if b[0] > 0.15 * boxes[0][0]][:3]
+    x0, y0 = min(b[1] for b in boxes), min(b[2] for b in boxes)
+    x1, y1 = max(b[3] for b in boxes), max(b[4] for b in boxes)
+    p = int(pad * max(x1 - x0, y1 - y0))
+    return max(x0 - p, 0), max(y0 - p, 0), min(x1 + p, W), min(y1 + p, H)
 
 
-def crop_card(img, x, y, r, out_size=768, pad=1.08):
+def crop_card(img, x, y, r, out_size=768, pad=1.15):
     """Square crop around a circle; pixels outside the circle are painted white."""
     r_pad = int(r * pad)
     x, y = int(x), int(y)
@@ -148,19 +173,25 @@ def crop_card(img, x, y, r, out_size=768, pad=1.08):
 
 
 def extract_cards(img):
-    """Return (list_of_card_crops, method_used)."""
+    """Returns (crops, method).
+    - 'circles': two separate cards found -> two circular card crops
+    - 'zoom':    cards overlap / unclear -> one zoomed crop around all card regions
+    - 'none':    nothing found -> only the full photo is used"""
     small, s = _resize_max(img, 1000)
-    circles, method = detect_hough(small), "hough"
-    if len(circles) < 2:
-        alt = detect_contours(small)
-        if len(alt) > len(circles):
-            circles, method = alt, "contour"
-    crops = []
-    for (x, y, r) in circles:
-        c = crop_card(img, x / s, y / s, r / s)
-        if c is not None:
-            crops.append(c)
-    return crops, (method if crops else "none")
+    mask = card_mask(small)
+    circles = detect_circles(small, mask)
+    if len(circles) == 2:
+        (xa, ya, ra), (xb, yb, rb) = circles
+        if np.hypot(xa - xb, ya - yb) > 0.95 * (ra + rb):  # not overlapping
+            crops = [crop_card(img, x / s, y / s, r / s) for x, y, r in circles]
+            if all(c is not None for c in crops):
+                return crops, "circles"
+    box = card_region(small, mask)
+    if box is not None:
+        x0, y0, x1, y1 = (int(v / s) for v in box)
+        if (x1 - x0) * (y1 - y0) < 0.8 * img.shape[0] * img.shape[1]:  # only if it actually zooms in
+            return [img[y0:y1, x0:x1].copy()], "zoom"
+    return [], "none"
 
 
 # --------------------------------------------------------------------------
@@ -234,13 +265,15 @@ Steps:
 def build_request(img, crops, ref_sheet):
     """Return (list_of_images, prompt_text) shared by every backend."""
     images, names = [img], ["the full photo"]
-    for i, c in enumerate(crops[:2]):
+    if len(crops) == 1:
+        images.append(crops[0]); names.append("a zoomed-in view of the cards (they may overlap)")
+    for i, c in enumerate(crops[:2] if len(crops) == 2 else []):
         images.append(c); names.append(f"a close-up crop of card {i + 1}")
     if ref_sheet is not None:
         images.append(ref_sheet)
         names.append("a labeled reference sheet of National Parks deck symbols")
     image_list = "; ".join(f"image {i + 1} is {n}" for i, n in enumerate(names))
-    if len(crops) < 2:
+    if not crops:
         image_list += " (automatic card cropping failed, rely on the full photo)"
     text = PROMPT.format(image_list=image_list, standard=", ".join(STANDARD),
                          parks=", ".join(PARKS), niners=", ".join(NINERS))
@@ -383,7 +416,8 @@ def main():
 
     if args.list_models:
         from google import genai
-        for m in genai.Client().models.list():
+        client = genai.Client()
+        for m in client.models.list():
             acts = getattr(m, "supported_actions", None) or []
             if not acts or "generateContent" in acts:
                 print(m.name.replace("models/", ""))
@@ -428,7 +462,7 @@ def main():
         crops, method = extract_cards(img)
         if args.debug_dir:
             for i, c in enumerate(crops):
-                cv2.imwrite(str(Path(args.debug_dir) / f"{p.stem}_card{i + 1}.jpg"), c)
+                cv2.imwrite(str(Path(args.debug_dir) / f"{p.stem}_{method}{i + 1}.jpg"), c)
         if args.dry_run:
             return p.name, None, method
         k = cache_key(p)
